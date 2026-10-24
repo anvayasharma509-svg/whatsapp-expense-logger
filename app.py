@@ -73,6 +73,7 @@ def _handle_photo(chat_id: int, message: dict, sheet_id: str) -> None:
         image_bytes = _download_photo(file_id)
         items = expense_parser.parse_order_screenshot(image_bytes)
     except Exception:
+        app.logger.exception("photo parse failed")
         _send_message(chat_id, "Could not read that image. Try a clearer screenshot.")
         return
 
@@ -84,6 +85,7 @@ def _handle_photo(chat_id: int, message: dict, sheet_id: str) -> None:
         sheets.batch_append_expenses(items, sheet_id)
         sheets.log_usage(sheet_id, "log_screenshot", "Groceries")
     except Exception:
+        app.logger.exception("screenshot sheet write failed")
         _send_message(chat_id, "Parsed the image but could not log items. Try again.")
         return
 
@@ -134,6 +136,7 @@ def process_update(update: dict) -> None:
     try:
         parsed = expense_parser.parse_message(body)
     except Exception:
+        app.logger.exception("parse_message failed")
         _send_message(chat_id, "Could not parse that right now. Try again in a moment.")
         return
 
@@ -156,6 +159,7 @@ def process_update(update: dict) -> None:
             sheets.append_expense(entry, sheet_id)
             sheets.log_usage(sheet_id, "log", entry.get("category"))
         except Exception:
+            app.logger.exception("append_expense failed")
             _send_message(chat_id, "Something went wrong saving that. Try again in a moment.")
             return
         note = entry.get("note")
@@ -171,6 +175,7 @@ def process_update(update: dict) -> None:
             sheets.log_usage(sheet_id, "query")
             reply = _handle_query(parsed.get("query", {}), sheet_id)
         except Exception:
+            app.logger.exception("query failed")
             reply = "Something went wrong reading that. Try again in a moment."
         _send_message(chat_id, reply)
 
