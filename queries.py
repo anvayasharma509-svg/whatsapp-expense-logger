@@ -1,5 +1,7 @@
 import anthropic
-from datetime import date
+from datetime import date, datetime
+from collections import defaultdict
+from decimal import Decimal, InvalidOperation
 import config
 import sheets
 
@@ -40,6 +42,83 @@ def _safe_sum(rows: list) -> float:
             except ValueError:
                 pass
     return total
+
+
+def format_inr(amount) -> str:
+    """Indian digit grouping: 150000 -> Rs 1,50,000."""
+    q = Decimal(str(amount)).quantize(Decimal("0.01"))
+    sign = "-" if q < 0 else ""
+    whole, _, paise = f"{abs(q):.2f}".partition(".")
+    head, tail = whole[:-3], whole[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    if head:
+        groups.insert(0, head)
+    grouped = ",".join(groups + [tail])
+    paise_part = f".{paise}" if paise != "00" else ""
+    return f"{sign}₹{grouped}{paise_part}"
+
+
+def total_received(sheet_id: str, month: str = None) -> str:
+    month = month or _current_month()
+    try:
+        prefix = datetime.strptime(month, "%b %Y").strftime("%Y-%m")
+    except ValueError:
+        return f"Could not understand the month {month}."
+
+    by_party = {}
+    names = {}
+    total = Decimal(0)
+    for row in sheets.get_received_rows(sheet_id):
+        if len(row) < 3 or not row[0].startswith(prefix):
+            continue
+        try:
+            amount = Decimal(str(row[2]))
+        except InvalidOperation:
+            continue
+        key = row[1].strip().lower()
+        names.setdefault(key, row[1].strip())
+        by_party[key] = by_party.get(key, Decimal(0)) + amount
+        total += amount
+
+    if not by_party:
+        return f"No money received in {month}."
+    assert sum(by_party.values()) == total
+
+    lines = [f"- {names[k]}: {format_inr(v)}" for k, v in sorted(by_party.items(), key=lambda kv: -kv[1])]
+    return f"Received in {month}: {format_inr(total)}\n" + "\n".join(lines)
+
+
+def limit_alerts(sheet_id: str, entries: list, limit: Decimal) -> str:
+    """Check each month the new entries landed in against the limit."""
+    added_by_month = defaultdict(Decimal)
+    for entry in entries:
+        try:
+            added_by_month[sheets._tab_from_entry_date(entry.get("date", ""))] += Decimal(str(entry.get("amount") or 0))
+        except InvalidOperation:
+            pass
+    return "".join(limit_alert(sheet_id, m, added, limit) for m, added in added_by_month.items())
+
+
+def limit_alert(sheet_id: str, month: str, added: Decimal, limit: Decimal) -> str:
+    """Alert text if the month's spend is above limit, louder on the expense that crosses it."""
+    total = Decimal(0)
+    for row in sheets.get_month_rows(sheet_id, month):
+        if len(row) > 2 and row[2] != "":
+            try:
+                total += Decimal(str(row[2]))
+            except InvalidOperation:
+                pass
+    if total <= limit:
+        return ""
+    if total - added <= limit:
+        return (
+            f"\n\nALERT: you just crossed your monthly limit of {format_inr(limit)}. "
+            f"{month} spend is now {format_inr(total)}."
+        )
+    return f"\n\nOver your {format_inr(limit)} limit by {format_inr(total - limit)} ({month} total {format_inr(total)})."
 
 
 def total_month(sheet_id: str, month: str = None) -> str:

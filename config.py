@@ -1,4 +1,5 @@
 import os
+from decimal import Decimal
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -16,3 +17,9 @@ if len(_chat_ids) != len(_sheets):
 
 # Keys are strings so lookups against str(chat_id) match
 USER_SHEETS: dict[str, str] = dict(zip(_chat_ids, _sheets))
+
+# Optional per-chat monthly spend limits: MONTHLY_LIMITS=123456789:26365,987654321:50000
+MONTHLY_LIMITS: dict[str, Decimal] = {
+    chat.strip(): Decimal(limit.strip())
+    for chat, limit in (pair.split(":") for pair in os.environ.get("MONTHLY_LIMITS", "").split(",") if pair.strip())
+}

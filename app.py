@@ -15,6 +15,10 @@ TELEGRAM_API = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}"
 _seen_updates: deque = deque(maxlen=200)
 _seen_lock = threading.Lock()
 
+# Which tab each chat wrote to last, so 'undo' reverses the right thing.
+# In memory only: after a restart, undo falls back to the expense tab.
+_last_write: dict = {}
+
 
 def _send_message(chat_id, text: str) -> None:
     requests.post(
@@ -39,6 +43,8 @@ def _handle_query(query: dict, sheet_id: str) -> str:
     n = int(query.get("n") or 5)
     question = query.get("question") or ""
 
+    if q_type == "total_received":
+        return queries.total_received(sheet_id, month)
     if q_type == "total_month":
         return queries.total_month(sheet_id, month)
     if q_type == "total_category" and category:
@@ -73,7 +79,7 @@ def _handle_photo(chat_id: int, message: dict, sheet_id: str) -> None:
         image_bytes = _download_photo(file_id)
         items = expense_parser.parse_order_screenshot(image_bytes)
     except Exception:
-        app.logger.exception("photo parse failed")
+        app.logger.exception("parse_order_screenshot failed")
         _send_message(chat_id, "Could not read that image. Try a clearer screenshot.")
         return
 
@@ -83,6 +89,7 @@ def _handle_photo(chat_id: int, message: dict, sheet_id: str) -> None:
 
     try:
         sheets.batch_append_expenses(items, sheet_id)
+        _last_write[chat_id] = "expense"
         sheets.log_usage(sheet_id, "log_screenshot", "Groceries")
     except Exception:
         app.logger.exception("screenshot sheet write failed")
@@ -90,10 +97,65 @@ def _handle_photo(chat_id: int, message: dict, sheet_id: str) -> None:
         return
 
     lines = "\n".join(f"- {item.get('note', 'Item')} | {item.get('amount')}" for item in items)
-    _send_message(chat_id, f"Logged {len(items)} items:\n{lines}")
+    _send_message(chat_id, f"Logged {len(items)} items:\n{lines}{_limit_note(chat_id, sheet_id, items)}")
+
+
+def _limit_note(chat_id, sheet_id: str, entries: list) -> str:
+    limit = config.MONTHLY_LIMITS.get(str(chat_id))
+    if limit is None:
+        return ""
+    try:
+        return queries.limit_alerts(sheet_id, entries, limit)
+    except Exception:
+        app.logger.exception("limit check failed")
+        return ""
+
+
+def _handle_receive(chat_id: int, message: dict, receipt: dict, sheet_id: str) -> None:
+    party = receipt.get("party")
+    if not party:
+        _send_message(chat_id, "Who did you receive that from?")
+        return
+
+    message_key = f"{chat_id}:{message.get('message_id')}"
+    try:
+        row = sheets.append_receipt(receipt, sheet_id, message_key)
+    except ValueError:
+        app.logger.warning("bad receipt amount: %r", receipt)
+        _send_message(chat_id, "What was the amount for that?")
+        return
+    except Exception:
+        app.logger.exception("append_receipt failed for: %r", receipt)
+        _send_message(chat_id, "Something went wrong saving that. Try again in a moment.")
+        return
+
+    if row is None:
+        _send_message(chat_id, "Already logged that one.")
+        return
+
+    _last_write[chat_id] = "receipt"
+    sheets.log_usage(sheet_id, "receive")
+    note = receipt.get("note")
+    note_part = f" | {note}" if note else ""
+    _send_message(
+        chat_id,
+        f"Logged: Received {queries.format_inr(row[2])} from {party}{note_part} | {receipt.get('date')}."
+        " Reply 'undo' to reverse.",
+    )
 
 
 def _handle_undo(chat_id: int, sheet_id: str) -> None:
+    if _last_write.pop(chat_id, None) == "receipt":
+        deleted = sheets.delete_last_receipt(sheet_id)
+        if deleted:
+            _send_message(
+                chat_id,
+                f"Deleted: Received {queries.format_inr(deleted['amount'])} from {deleted['party']} | {deleted['date']}",
+            )
+        else:
+            _send_message(chat_id, "Nothing to undo.")
+        return
+
     deleted = sheets.delete_last_row(sheet_id)
     if deleted:
         _send_message(
@@ -136,13 +198,16 @@ def process_update(update: dict) -> None:
     try:
         parsed = expense_parser.parse_message(body)
     except Exception:
-        app.logger.exception("parse_message failed")
+        app.logger.exception("parse_message failed for: %r", body)
         _send_message(chat_id, "Could not parse that right now. Try again in a moment.")
         return
 
     error = parsed.get("error")
     if error == "no_amount":
         _send_message(chat_id, "What was the amount for that?")
+        return
+    if error == "no_party":
+        _send_message(chat_id, "Who did you receive that from?")
         return
     if error == "unrecognisable":
         _send_message(chat_id, "Could not parse that. Try: flight 8977 delhi trip")
@@ -153,13 +218,17 @@ def process_update(update: dict) -> None:
     if intent == "undo":
         _handle_undo(chat_id, sheet_id)
 
+    elif intent == "receive":
+        _handle_receive(chat_id, message, parsed.get("receipt") or {}, sheet_id)
+
     elif intent == "log":
         entry = parsed.get("entry", {})
         try:
             sheets.append_expense(entry, sheet_id)
+            _last_write[chat_id] = "expense"
             sheets.log_usage(sheet_id, "log", entry.get("category"))
         except Exception:
-            app.logger.exception("append_expense failed")
+            app.logger.exception("append_expense failed for: %r", entry)
             _send_message(chat_id, "Something went wrong saving that. Try again in a moment.")
             return
         note = entry.get("note")
@@ -168,7 +237,7 @@ def process_update(update: dict) -> None:
             f"Logged: {entry.get('category')} | {entry.get('amount')}{note_part} | {entry.get('date')}."
             " Reply 'undo' to reverse."
         )
-        _send_message(chat_id, reply)
+        _send_message(chat_id, reply + _limit_note(chat_id, sheet_id, [entry]))
 
     elif intent == "query":
         try:

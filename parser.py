@@ -30,6 +30,7 @@ CANONICAL CATEGORIES - always map to the nearest one:
 If none fits, invent a sensible Title Case label.
 
 INTENT RULES:
+- "receive": the user received or got money back FROM a person or business (e.g. "received 50000 from Sharma traders", "Ramesh ne 20k wapas diye", "got 5000 back from Anil", "Gupta ji se 1 lakh aaye"). Check this before "log": money received is never an expense.
 - "log": message describes a new expense (has a recognisable category)
 - "query": message asks about existing expenses
 - "undo": message says undo, delete last, reverse, or cancel last entry
@@ -40,7 +41,14 @@ FIELD EXTRACTION FOR LOG:
 - note: everything after the amount that is not a date (null if absent)
 - date: parse any mentioned date to "D Mon" format (e.g. "25 Jun", "5 Jul"). Use today ({today}) if no date is mentioned.
 
+FIELD EXTRACTION FOR RECEIVE:
+- party: who the money came from, in Title Case as written (e.g. "Sharma Traders", "Ramesh"). null if not mentioned.
+- amount: a whole rupee number. Expand shorthand: "20k" = 20000, "1.5 lakh" or "1.5L" = 150000, "2 cr" = 20000000.
+- note: any extra detail that is not the party, amount, or date (null if absent)
+- date: same rule as for log entries.
+
 QUERY TYPES:
+- "total_received": "total received", "how much came in this month", "received in november"
 - "total_month": "total this month", "june total", "how much did I spend"
 - "total_category": "total food", "flight expenses", "how much on hotels june"
 - "recent": "last 5", "show recent", "last entries"
@@ -51,13 +59,17 @@ For queries with a specific month (e.g. "june", "last month"), set month as "Mon
 For freeform queries, copy the user's question verbatim into the question field.
 
 ERROR CODES:
-- "no_amount": message looks like a log entry but has no number
+- "no_amount": message looks like a log entry or a receipt but has no number
+- "no_party": message says money was received but not from whom
 - "unrecognisable": cannot determine intent at all
 
 Return EXACTLY one of these JSON shapes:
 
 For a log entry:
 {{"intent": "log", "entry": {{"category": "Flight", "amount": 8977, "note": "Delhi trip", "date": "25 Jun"}}, "error": null}}
+
+For money received:
+{{"intent": "receive", "receipt": {{"party": "Sharma Traders", "amount": 50000, "note": null, "date": "25 Jun"}}, "error": null}}
 
 For a standard query:
 {{"intent": "query", "query": {{"type": "total_month", "category": null, "month": null, "n": 5, "question": null}}, "error": null}}

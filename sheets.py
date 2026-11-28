@@ -1,12 +1,15 @@
 import os
 import json
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from googleapiclient.discovery import build
 from google.oauth2 import service_account
 import config
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 HEADERS = ["Date", "Category", "Amount", "Note"]
+RECEIVED_TAB = "Received"
+RECEIVED_HEADERS = ["Date", "From", "Amount", "Note", "Message ID"]
 
 _service = None
 
@@ -71,6 +74,138 @@ def _ensure_usage_tab(service, sheet_id: str) -> None:
             valueInputOption="RAW",
             body={"values": [["Timestamp", "Intent", "Category"]]},
         ).execute()
+
+
+def _ensure_received_tab(service, sheet_id: str) -> None:
+    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    existing = {s["properties"]["title"] for s in spreadsheet["sheets"]}
+
+    if RECEIVED_TAB not in existing:
+        service.spreadsheets().batchUpdate(
+            spreadsheetId=sheet_id,
+            body={"requests": [{"addSheet": {"properties": {"title": RECEIVED_TAB}}}]},
+        ).execute()
+        service.spreadsheets().values().update(
+            spreadsheetId=sheet_id,
+            range=f"'{RECEIVED_TAB}'!A1:E1",
+            valueInputOption="RAW",
+            body={"values": [RECEIVED_HEADERS]},
+        ).execute()
+
+
+def _iso_from_entry_date(entry_date: str) -> str:
+    """Convert the parser's 'D Mon' to YYYY-MM-DD. A date later than today belongs to last year."""
+    today = date.today()
+    try:
+        d = datetime.strptime(f"{entry_date} {today.year}", "%d %b %Y").date()
+    except (ValueError, TypeError):
+        return today.isoformat()
+    if d > today:
+        d = d.replace(year=today.year - 1)
+    return d.isoformat()
+
+
+def _to_amount(value):
+    """Whole rupees as int, otherwise a 2-decimal string. Never a float."""
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, TypeError):
+        raise ValueError(f"bad amount: {value!r}")
+    if not d.is_finite() or d <= 0:
+        raise ValueError(f"bad amount: {value!r}")
+    if d == d.to_integral_value():
+        return int(d)
+    return str(d.quantize(Decimal("0.01")))
+
+
+def append_receipt(entry: dict, sheet_id: str, message_key: str):
+    """Append money received to the Received tab. Returns the row, or None if message_key was already logged."""
+    service = _get_service()
+    _ensure_received_tab(service, sheet_id)
+
+    existing = service.spreadsheets().values().get(
+        spreadsheetId=sheet_id,
+        range=f"'{RECEIVED_TAB}'!E2:E",
+    ).execute().get("values", [])
+    if any(r and r[0] == message_key for r in existing):
+        return None
+
+    row = [
+        _iso_from_entry_date(entry.get("date", "")),
+        entry.get("party") or "",
+        _to_amount(entry.get("amount")),
+        entry.get("note") or "",
+        message_key,
+    ]
+    service.spreadsheets().values().append(
+        spreadsheetId=sheet_id,
+        range=f"'{RECEIVED_TAB}'!A:E",
+        valueInputOption="RAW",
+        insertDataOption="INSERT_ROWS",
+        body={"values": [row]},
+    ).execute()
+    return row
+
+
+def get_received_rows(sheet_id: str) -> list:
+    service = _get_service()
+    try:
+        result = service.spreadsheets().values().get(
+            spreadsheetId=sheet_id,
+            range=f"'{RECEIVED_TAB}'!A2:E",
+        ).execute()
+        return result.get("values", [])
+    except Exception:
+        return []
+
+
+def delete_last_receipt(sheet_id: str):
+    """Delete the last row of the Received tab. Returns the deleted row as a dict, or None."""
+    service = _get_service()
+    try:
+        values = service.spreadsheets().values().get(
+            spreadsheetId=sheet_id,
+            range=f"'{RECEIVED_TAB}'!A:E",
+        ).execute().get("values", [])
+    except Exception:
+        return None
+
+    if len(values) <= 1:
+        return None
+
+    last_row = values[-1]
+    last_row_index = len(values) - 1
+
+    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    sheet_gid = next(
+        (s["properties"]["sheetId"] for s in spreadsheet["sheets"]
+         if s["properties"]["title"] == RECEIVED_TAB),
+        None,
+    )
+    if sheet_gid is None:
+        return None
+
+    service.spreadsheets().batchUpdate(
+        spreadsheetId=sheet_id,
+        body={
+            "requests": [{
+                "deleteDimension": {
+                    "range": {
+                        "sheetId": sheet_gid,
+                        "dimension": "ROWS",
+                        "startIndex": last_row_index,
+                        "endIndex": last_row_index + 1,
+                    }
+                }
+            }]
+        },
+    ).execute()
+
+    return {
+        "date": last_row[0] if len(last_row) > 0 else "",
+        "party": last_row[1] if len(last_row) > 1 else "",
+        "amount": last_row[2] if len(last_row) > 2 else "",
+    }
 
 
 def append_expense(entry: dict, sheet_id: str) -> None:
