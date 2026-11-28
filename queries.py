@@ -1,11 +1,21 @@
 import anthropic
+import calendar
 from datetime import date, datetime
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import config
 import sheets
 
 _client = None
+
+# Spend up to this multiple of the day's pace is a caution; beyond it is an alarm.
+PACE_CAUTION = Decimal("1.2")
+# A single expense above this share of the monthly limit is flagged as a big spend.
+BIG_SPEND_SHARE = Decimal("0.10")
+
+
+def _today() -> date:
+    return date.today()
 
 
 def _get_client() -> anthropic.Anthropic:
@@ -142,17 +152,70 @@ def limit_alerts(sheet_id: str, entries: list, limit: Decimal) -> str:
     return "".join(limit_alert(sheet_id, m, added, limit) for m, added in added_by_month.items())
 
 
+def _rupees(amount: Decimal, rounding=ROUND_HALF_UP) -> Decimal:
+    return amount.quantize(Decimal("1"), rounding=rounding)
+
+
 def limit_alert(sheet_id: str, month: str, added: Decimal, limit: Decimal) -> str:
-    """Alert text if the month's spend is above limit, louder on the expense that crosses it."""
+    """Compare the month's spend to an even daily pace of the limit and return alert lines."""
     total = _month_spent(sheet_id, month)
-    if total <= limit:
-        return ""
-    if total - added <= limit:
-        return (
-            f"\n\nALERT: you just crossed your monthly limit of {format_inr(limit)}. "
-            f"{month} spend is now {format_inr(total)}."
+    first = datetime.strptime(month, "%b %Y").date()
+    days = calendar.monthrange(first.year, first.month)[1]
+    today = _today()
+    if (first.year, first.month) == (today.year, today.month):
+        day = today.day
+    elif first < today:
+        day = days
+    else:
+        day = 1
+
+    daily = limit / days
+    expected = daily * day
+    days_left = days - day
+    date_label = f"{day} {first.strftime('%b')}"
+    lines = []
+
+    if added > limit * BIG_SPEND_SHARE:
+        lines.append(f"\U0001f4b8 Big spend: {format_inr(added)} is {added / daily:.1f} days of budget in one go.")
+
+    if total > limit:
+        if total - added <= limit:
+            msg = (
+                f"\U0001f6a8\U0001f6a8 BUDGET BLOWN \U0001f6a8\U0001f6a8\n"
+                f"You just crossed your {format_inr(limit)} limit for {month}. Spent: {format_inr(total)}."
+            )
+            if days_left:
+                msg += f"\n{days_left} days still left. Stop all non-essential spending."
+            lines.append(msg)
+        else:
+            lines.append(
+                f"\U0001f6a8 Over budget by {format_inr(total - limit)} ({month} total {format_inr(total)}). "
+                "Every rupee now is overspending."
+            )
+        return "".join(f"\n\n{line}" for line in lines)
+
+    remaining = limit - total
+    if days_left:
+        allowance = _rupees(remaining / days_left, ROUND_DOWN)
+        allowance_line = f"To stay within {format_inr(limit)}, spend under {format_inr(allowance)}/day for the next {days_left} days."
+    else:
+        allowance_line = f"{format_inr(remaining)} left for today."
+
+    if total <= expected:
+        lines.append(f"✅ On track: {format_inr(_rupees(expected - total))} under pace for {date_label}.")
+    elif total <= expected * PACE_CAUTION:
+        lines.append(
+            f"⚠️ Ahead of pace by {format_inr(_rupees(total - expected))} "
+            f"(budget up to {date_label} was {format_inr(_rupees(expected))}). Go easy.\n{allowance_line}"
         )
-    return f"\n\nOver your {format_inr(limit)} limit by {format_inr(total - limit)} ({month} total {format_inr(total)})."
+    else:
+        lines.append(
+            f"\U0001f6a8 OVERSPENDING ALERT \U0001f6a8\n"
+            f"{date_label}: you've spent {format_inr(total)}. Your budget up to today was "
+            f"{format_inr(_rupees(expected))} ({(total / expected - 1) * 100:.0f}% over pace).\n"
+            f"You've used {total / daily:.0f} days of budget in {day} days.\n{allowance_line}"
+        )
+    return "".join(f"\n\n{line}" for line in lines)
 
 
 def total_month(sheet_id: str, month: str = None) -> str:
