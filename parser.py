@@ -49,6 +49,7 @@ FIELD EXTRACTION FOR RECEIVE:
 
 QUERY TYPES:
 - "total_received": "total received", "how much came in this month", "received in november"
+- "summary": received AND spent together, or net/balance: "summary", "net", "net this month", "received vs spent", "hisaab", "is mahine ka hisaab", "kitna aaya kitna gaya", "kitna bacha"
 - "total_month": "total this month", "june total", "how much did I spend"
 - "total_category": "total food", "flight expenses", "how much on hotels june"
 - "recent": "last 5", "show recent", "last entries"

@@ -43,6 +43,8 @@ def _handle_query(query: dict, sheet_id: str) -> str:
     n = int(query.get("n") or 5)
     question = query.get("question") or ""
 
+    if q_type == "summary":
+        return queries.month_summary(sheet_id, month)
     if q_type == "total_received":
         return queries.total_received(sheet_id, month)
     if q_type == "total_month":

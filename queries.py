@@ -61,13 +61,20 @@ def format_inr(amount) -> str:
     return f"{sign}₹{grouped}{paise_part}"
 
 
-def total_received(sheet_id: str, month: str = None) -> str:
-    month = month or _current_month()
-    try:
-        prefix = datetime.strptime(month, "%b %Y").strftime("%Y-%m")
-    except ValueError:
-        return f"Could not understand the month {month}."
+def _month_spent(sheet_id: str, month: str) -> Decimal:
+    total = Decimal(0)
+    for row in sheets.get_month_rows(sheet_id, month):
+        if len(row) > 2 and row[2] != "":
+            try:
+                total += Decimal(str(row[2]))
+            except InvalidOperation:
+                pass
+    return total
 
+
+def _received_by_party(sheet_id: str, month: str):
+    """Returns (by_party, display_names, total) for one 'Mon YYYY' month. Raises ValueError on a bad month."""
+    prefix = datetime.strptime(month, "%b %Y").strftime("%Y-%m")
     by_party = {}
     names = {}
     total = Decimal(0)
@@ -82,13 +89,46 @@ def total_received(sheet_id: str, month: str = None) -> str:
         names.setdefault(key, row[1].strip())
         by_party[key] = by_party.get(key, Decimal(0)) + amount
         total += amount
+    assert sum(by_party.values()) == total
+    return by_party, names, total
+
+
+def total_received(sheet_id: str, month: str = None) -> str:
+    month = month or _current_month()
+    try:
+        by_party, names, total = _received_by_party(sheet_id, month)
+    except ValueError:
+        return f"Could not understand the month {month}."
 
     if not by_party:
         return f"No money received in {month}."
-    assert sum(by_party.values()) == total
 
     lines = [f"- {names[k]}: {format_inr(v)}" for k, v in sorted(by_party.items(), key=lambda kv: -kv[1])]
     return f"Received in {month}: {format_inr(total)}\n" + "\n".join(lines)
+
+
+def month_summary(sheet_id: str, month: str = None) -> str:
+    """Received, spent, and net (received minus spent) for one month."""
+    month = month or _current_month()
+    try:
+        _, _, received = _received_by_party(sheet_id, month)
+    except ValueError:
+        return f"Could not understand the month {month}."
+    spent = _month_spent(sheet_id, month)
+    net = received - spent
+
+    if net > 0:
+        net_line = f"Net: +{format_inr(net)} (more came in than went out)"
+    elif net < 0:
+        net_line = f"Net: {format_inr(net)} (spent more than came in)"
+    else:
+        net_line = f"Net: {format_inr(net)}"
+    return (
+        f"{month} summary\n"
+        f"Received: {format_inr(received)}\n"
+        f"Spent: {format_inr(spent)}\n"
+        f"{net_line}"
+    )
 
 
 def limit_alerts(sheet_id: str, entries: list, limit: Decimal) -> str:
@@ -104,13 +144,7 @@ def limit_alerts(sheet_id: str, entries: list, limit: Decimal) -> str:
 
 def limit_alert(sheet_id: str, month: str, added: Decimal, limit: Decimal) -> str:
     """Alert text if the month's spend is above limit, louder on the expense that crosses it."""
-    total = Decimal(0)
-    for row in sheets.get_month_rows(sheet_id, month):
-        if len(row) > 2 and row[2] != "":
-            try:
-                total += Decimal(str(row[2]))
-            except InvalidOperation:
-                pass
+    total = _month_spent(sheet_id, month)
     if total <= limit:
         return ""
     if total - added <= limit:
