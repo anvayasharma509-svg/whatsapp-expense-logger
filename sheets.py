@@ -12,10 +12,12 @@ RECEIVED_TAB = "Received"
 RECEIVED_HEADERS = ["Date", "From", "Amount", "Note", "Message ID"]
 
 _service = None
+_spreadsheets_api = None
+_values_api = None
 
 
 def _get_service():
-    global _service
+    global _service, _spreadsheets_api, _values_api
     if _service is None:
         creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
         if creds_json:
@@ -26,7 +28,21 @@ def _get_service():
                 config.GOOGLE_CREDENTIALS_FILE, scopes=SCOPES
             )
         _service = build("sheets", "v4", credentials=creds)
+        # Each service.spreadsheets() or .values() call builds a large new object that
+        # Python frees slowly, enough to exceed Render's 512 MB. Build them once and reuse.
+        _spreadsheets_api = _service.spreadsheets()
+        _values_api = _spreadsheets_api.values()
     return _service
+
+
+def _spreadsheets():
+    _get_service()
+    return _spreadsheets_api
+
+
+def _values():
+    _get_service()
+    return _values_api
 
 
 def _current_month_tab() -> str:
@@ -41,16 +57,18 @@ def _tab_from_entry_date(entry_date: str) -> str:
         return _current_month_tab()
 
 
-def _ensure_tab(service, sheet_id: str, tab_name: str) -> None:
-    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+def _ensure_tab(sheet_id: str, tab_name: str) -> None:
+    spreadsheet = _spreadsheets().get(
+        spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)"
+    ).execute()
     existing = {s["properties"]["title"] for s in spreadsheet["sheets"]}
 
     if tab_name not in existing:
-        service.spreadsheets().batchUpdate(
+        _spreadsheets().batchUpdate(
             spreadsheetId=sheet_id,
             body={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
         ).execute()
-        service.spreadsheets().values().update(
+        _values().update(
             spreadsheetId=sheet_id,
             range=f"'{tab_name}'!A1:D1",
             valueInputOption="RAW",
@@ -58,17 +76,19 @@ def _ensure_tab(service, sheet_id: str, tab_name: str) -> None:
         ).execute()
 
 
-def _ensure_usage_tab(service, sheet_id: str) -> None:
+def _ensure_usage_tab(sheet_id: str) -> None:
     tab_name = "Usage"
-    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    spreadsheet = _spreadsheets().get(
+        spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)"
+    ).execute()
     existing = {s["properties"]["title"] for s in spreadsheet["sheets"]}
 
     if tab_name not in existing:
-        service.spreadsheets().batchUpdate(
+        _spreadsheets().batchUpdate(
             spreadsheetId=sheet_id,
             body={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
         ).execute()
-        service.spreadsheets().values().update(
+        _values().update(
             spreadsheetId=sheet_id,
             range="'Usage'!A1:C1",
             valueInputOption="RAW",
@@ -76,16 +96,18 @@ def _ensure_usage_tab(service, sheet_id: str) -> None:
         ).execute()
 
 
-def _ensure_received_tab(service, sheet_id: str) -> None:
-    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+def _ensure_received_tab(sheet_id: str) -> None:
+    spreadsheet = _spreadsheets().get(
+        spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)"
+    ).execute()
     existing = {s["properties"]["title"] for s in spreadsheet["sheets"]}
 
     if RECEIVED_TAB not in existing:
-        service.spreadsheets().batchUpdate(
+        _spreadsheets().batchUpdate(
             spreadsheetId=sheet_id,
             body={"requests": [{"addSheet": {"properties": {"title": RECEIVED_TAB}}}]},
         ).execute()
-        service.spreadsheets().values().update(
+        _values().update(
             spreadsheetId=sheet_id,
             range=f"'{RECEIVED_TAB}'!A1:E1",
             valueInputOption="RAW",
@@ -120,10 +142,9 @@ def _to_amount(value):
 
 def append_receipt(entry: dict, sheet_id: str, message_key: str):
     """Append money received to the Received tab. Returns the row, or None if message_key was already logged."""
-    service = _get_service()
-    _ensure_received_tab(service, sheet_id)
+    _ensure_received_tab(sheet_id)
 
-    existing = service.spreadsheets().values().get(
+    existing = _values().get(
         spreadsheetId=sheet_id,
         range=f"'{RECEIVED_TAB}'!E2:E",
     ).execute().get("values", [])
@@ -137,7 +158,7 @@ def append_receipt(entry: dict, sheet_id: str, message_key: str):
         entry.get("note") or "",
         message_key,
     ]
-    service.spreadsheets().values().append(
+    _values().append(
         spreadsheetId=sheet_id,
         range=f"'{RECEIVED_TAB}'!A:E",
         valueInputOption="RAW",
@@ -148,9 +169,8 @@ def append_receipt(entry: dict, sheet_id: str, message_key: str):
 
 
 def get_received_rows(sheet_id: str) -> list:
-    service = _get_service()
     try:
-        result = service.spreadsheets().values().get(
+        result = _values().get(
             spreadsheetId=sheet_id,
             range=f"'{RECEIVED_TAB}'!A2:E",
         ).execute()
@@ -161,9 +181,8 @@ def get_received_rows(sheet_id: str) -> list:
 
 def delete_last_receipt(sheet_id: str):
     """Delete the last row of the Received tab. Returns the deleted row as a dict, or None."""
-    service = _get_service()
     try:
-        values = service.spreadsheets().values().get(
+        values = _values().get(
             spreadsheetId=sheet_id,
             range=f"'{RECEIVED_TAB}'!A:E",
         ).execute().get("values", [])
@@ -176,7 +195,9 @@ def delete_last_receipt(sheet_id: str):
     last_row = values[-1]
     last_row_index = len(values) - 1
 
-    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    spreadsheet = _spreadsheets().get(
+        spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)"
+    ).execute()
     sheet_gid = next(
         (s["properties"]["sheetId"] for s in spreadsheet["sheets"]
          if s["properties"]["title"] == RECEIVED_TAB),
@@ -185,7 +206,7 @@ def delete_last_receipt(sheet_id: str):
     if sheet_gid is None:
         return None
 
-    service.spreadsheets().batchUpdate(
+    _spreadsheets().batchUpdate(
         spreadsheetId=sheet_id,
         body={
             "requests": [{
@@ -209,9 +230,8 @@ def delete_last_receipt(sheet_id: str):
 
 
 def append_expense(entry: dict, sheet_id: str) -> None:
-    service = _get_service()
     tab_name = _tab_from_entry_date(entry.get("date", ""))
-    _ensure_tab(service, sheet_id, tab_name)
+    _ensure_tab(sheet_id, tab_name)
 
     row = [
         entry.get("date", ""),
@@ -219,7 +239,7 @@ def append_expense(entry: dict, sheet_id: str) -> None:
         entry.get("amount", 0),
         entry.get("note") or "",
     ]
-    service.spreadsheets().values().append(
+    _values().append(
         spreadsheetId=sheet_id,
         range=f"'{tab_name}'!A:D",
         valueInputOption="RAW",
@@ -233,7 +253,6 @@ def batch_append_expenses(entries: list, sheet_id: str) -> None:
     if not entries:
         return
     from collections import defaultdict
-    service = _get_service()
     by_tab = defaultdict(list)
     for entry in entries:
         tab = _tab_from_entry_date(entry.get("date", ""))
@@ -244,8 +263,8 @@ def batch_append_expenses(entries: list, sheet_id: str) -> None:
             entry.get("note") or "",
         ])
     for tab_name, rows in by_tab.items():
-        _ensure_tab(service, sheet_id, tab_name)
-        service.spreadsheets().values().append(
+        _ensure_tab(sheet_id, tab_name)
+        _values().append(
             spreadsheetId=sheet_id,
             range=f"'{tab_name}'!A:D",
             valueInputOption="RAW",
@@ -255,11 +274,10 @@ def batch_append_expenses(entries: list, sheet_id: str) -> None:
 
 
 def get_month_rows(sheet_id: str, month: str = None) -> list:
-    service = _get_service()
     tab_name = month or _current_month_tab()
 
     try:
-        result = service.spreadsheets().values().get(
+        result = _values().get(
             spreadsheetId=sheet_id,
             range=f"'{tab_name}'!A2:D",
         ).execute()
@@ -270,11 +288,10 @@ def get_month_rows(sheet_id: str, month: str = None) -> list:
 
 def get_months_data(sheet_id: str, months: list) -> dict:
     """Fetch data from multiple month tabs. Returns {month: [rows]}."""
-    service = _get_service()
     result = {}
     for month in months:
         try:
-            r = service.spreadsheets().values().get(
+            r = _values().get(
                 spreadsheetId=sheet_id,
                 range=f"'{month}'!A2:D",
             ).execute()
@@ -286,11 +303,10 @@ def get_months_data(sheet_id: str, months: list) -> dict:
 
 def delete_last_row(sheet_id: str):
     """Delete the last data row from the current month tab. Returns the deleted row or None."""
-    service = _get_service()
     tab_name = _current_month_tab()
 
     try:
-        result = service.spreadsheets().values().get(
+        result = _values().get(
             spreadsheetId=sheet_id,
             range=f"'{tab_name}'!A:D",
         ).execute()
@@ -306,7 +322,9 @@ def delete_last_row(sheet_id: str):
     last_row_index = len(values) - 1  # 0-based index in the sheet
 
     # Get the numeric sheet ID (sheetId) for the tab
-    spreadsheet = service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    spreadsheet = _spreadsheets().get(
+        spreadsheetId=sheet_id, fields="sheets.properties(sheetId,title)"
+    ).execute()
     sheet_gid = None
     for s in spreadsheet["sheets"]:
         if s["properties"]["title"] == tab_name:
@@ -316,7 +334,7 @@ def delete_last_row(sheet_id: str):
     if sheet_gid is None:
         return None
 
-    service.spreadsheets().batchUpdate(
+    _spreadsheets().batchUpdate(
         spreadsheetId=sheet_id,
         body={
             "requests": [{
@@ -343,10 +361,9 @@ def delete_last_row(sheet_id: str):
 def log_usage(sheet_id: str, intent: str, category: str = None) -> None:
     """Append a row to the Usage tab tracking message activity per user."""
     try:
-        service = _get_service()
-        _ensure_usage_tab(service, sheet_id)
+        _ensure_usage_tab(sheet_id)
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
-        service.spreadsheets().values().append(
+        _values().append(
             spreadsheetId=sheet_id,
             range="'Usage'!A:C",
             valueInputOption="RAW",
